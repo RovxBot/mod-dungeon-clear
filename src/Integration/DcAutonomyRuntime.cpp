@@ -4,6 +4,9 @@
 #include "Ai/Dungeon/DungeonClear/Action/DcActionShared.h"
 #include "Ai/Dungeon/DungeonClear/Action/DungeonClearChatActions.h"
 #include "Ai/Dungeon/DungeonClear/Data/BossSpawnIndex.h"
+#include "Ai/Dungeon/DungeonClear/Data/DungeonWingRegistry.h"
+#include "Ai/Dungeon/DungeonClear/Overrides/BossRosterRegistry.h"
+#include "TestRun/DcTestDungeonRegistry.h"
 #include "Ai/Dungeon/DungeonClear/Settings/DcSettings.h"
 #include "Ai/Dungeon/DungeonClear/Util/DcLeaderSignal.h"
 #include "Ai/Dungeon/DungeonClear/Util/DcPlayerbotCompat.h"
@@ -11,6 +14,7 @@
 #include "Ai/Dungeon/DungeonClear/Util/DcRunProgress.h"
 #include "DcModuleEnable.h"
 #include "DBCStructure.h"
+#include "DBCStores.h"
 #include "Group.h"
 #include "InstanceScript.h"
 #include "Item.h"
@@ -25,6 +29,7 @@
 #include "Playerbots.h"
 #include "WorldScript.h"
 #include <ctime>
+#include <map>
 #include <thread>
 
 namespace DcAutonomy
@@ -52,6 +57,105 @@ bool Bot(Player* p)
     auto* ai = p ? GET_PLAYERBOT_AI(p) : nullptr;
     return p && ai && !p->IsGameMaster() && !DcPlayerbotCompat::IsHumanControlled(p) &&
            !DcPlayerbotCompat::IsHumanControlled(ai->GetMaster());
+}
+bool OutdoorPortalMap(std::uint32_t id)
+{
+    auto const* map = sMapStore.LookupEntry(id);
+    return map && map->IsContinent() && !map->Instanceable() && map->Expansion() <= 1;
+}
+// Purely read loaded game metadata and the existing DC registry/roster.
+// Never use a test-run coordinate, test driver, synthetic roster or gear.
+std::vector<CatalogProfile> BuildCatalog()
+{
+    std::map<std::uint32_t, DcTestDungeonRegistry::Row const*> rows;
+    for (auto const& row : DcTestDungeonRegistry::All())
+    {
+        if (DcTestDungeonRegistry::IsScenario(row))
+            continue;
+        auto inserted = rows.emplace(row.mapId, &row);
+        // Prefer a full-dungeon row (e.g. a connected map with wing labels).
+        if (!inserted.second && !row.wing[0])
+            inserted.first->second = &row;
+    }
+    std::vector<CatalogProfile> result;
+    for (auto const& pair : rows)
+    {
+        auto const& row = *pair.second;
+        CatalogEvidence e;
+        e.map = row.mapId;
+        e.name = row.name;
+        e.recommendedLevel = row.recommendedLevel;
+        auto const* map = sMapStore.LookupEntry(row.mapId);
+        if (map)
+        {
+            e.expansion = map->Expansion();
+            e.cap = DcTestDungeonRegistry::MaxPlayers(row);
+            e.normalDungeon = map->IsDungeon() && !map->IsRaid() &&
+                              sObjectMgr->GetInstanceTemplate(row.mapId);
+        }
+        auto const* wings = DungeonWingRegistry::Get(row.mapId);
+        e.isolatedWing = wings && wings->isolated;
+        // Avoid building unrelated raid/Wrath/isolated-wing rosters.
+        if (e.normalDungeon && e.cap == 5 && e.expansion <= 1 && !e.isolatedWing)
+        {
+            for (auto const& portal : sObjectMgr->GetAllAreaTriggerTeleports())
+            {
+                if (!portal.first || portal.second.target_mapId != e.map)
+                    continue;
+                auto const* trigger = sObjectMgr->GetAreaTrigger(portal.first);
+                if (trigger && OutdoorPortalMap(trigger->map) &&
+                    MapMgr::IsValidMapCoord(trigger->map, trigger->x, trigger->y, trigger->z) &&
+                    MapMgr::IsValidMapCoord(e.map, portal.second.target_X, portal.second.target_Y,
+                                            portal.second.target_Z, portal.second.target_Orientation))
+                {
+                    e.entrance = true;
+                    break;
+                }
+            }
+            auto const* exit = sObjectMgr->GetGoBackTrigger(e.map);
+            e.exit = exit && OutdoorPortalMap(exit->target_mapId) &&
+                     MapMgr::IsValidMapCoord(exit->target_mapId, exit->target_X, exit->target_Y,
+                                             exit->target_Z, exit->target_Orientation);
+            auto roster = BossRosterRegistry::Apply(e.map, DcDiffKey::Dungeon(DUNGEON_DIFFICULTY_NORMAL),
+                                                       BossSpawnIndex::Get(e.map, DUNGEON_DIFFICULTY_NORMAL));
+            for (auto const& anchor : roster)
+                e.actionableRoster = e.actionableRoster || (anchor.entry && !anchor.skipByDesign);
+            // Dynamic/scripted encounters need not have a static boss spawn.
+            // DC owns all encounter routing; core instance bits independently
+            // fence completed status. Missing bits never imply success.
+            auto const* definitions = sObjectMgr->GetDungeonEncounterList(e.map, DUNGEON_DIFFICULTY_NORMAL);
+            if (definitions)
+                for (auto const* encounter : *definitions)
+                {
+                    if (!encounter || !encounter->dbcEntry || !encounter->dbcEntry->id ||
+                        encounter->dbcEntry->mapId != e.map || encounter->dbcEntry->difficulty != DUNGEON_DIFFICULTY_NORMAL ||
+                        !encounter->creditEntry ||
+                        (encounter->creditType != ENCOUNTER_CREDIT_KILL_CREATURE &&
+                         encounter->creditType != ENCOUNTER_CREDIT_CAST_SPELL))
+                        e.encounterIndices.push_back(32); // Malformed evidence fails closed.
+                    else
+                        e.encounterIndices.push_back(encounter->dbcEntry->encounterIndex);
+                }
+        }
+        result.push_back(BuildCatalogProfile(e));
+    }
+    return result;
+}
+std::vector<CatalogProfile> const& CatalogRows()
+{
+    // Process-lifetime loaded definitions, same as the DC spawn index.
+    // Construct only on the world-thread after the trusted bridge is enabled.
+    static auto const rows = BuildCatalog();
+    return rows;
+}
+CatalogProfile const* CatalogByPermit(Permit const& p)
+{
+    if (p.profileVersion != CatalogProfileVersion || p.realmExpansion > 1)
+        return nullptr;
+    for (auto const& row : CatalogRows())
+        if (CatalogAllowed(row, p.profileVersion, p.profile, p.map, p.difficulty, p.realmExpansion))
+            return &row;
+    return nullptr;
 }
 std::uint32_t RequiredMask(PilotProfile const& profile)
 {
@@ -97,13 +201,20 @@ public:
         return DcModule::IsEnabled() && DcSettings::GetBool(ObjectGuid::Empty, "Autonomy.Enable");
     }
     std::uint64_t Now() const override { return static_cast<std::uint64_t>(std::time(nullptr)); }
+    std::uint32_t CatalogMask(Permit const& p) const override
+    {
+        auto const* profile = CatalogByPermit(p);
+        return profile ? profile->requiredEncounters : 0;
+    }
     std::string Validate(Permit const& p) const override
     {
-        auto const* profile = FindPilot(p.profileVersion, p.profile);
-        if (!profile || !PilotAllowed(p.profileVersion, p.profile, p.map, p.difficulty, p.realmExpansion))
-            return "unsupported_pilot_profile";
         if (p.realmExpansion != DcSettings::GetUInt(ObjectGuid::Empty, "Autonomy.MaxExpansion"))
             return "realm_progression_cap_mismatch";
+        auto const* profile = FindPilot(p.profileVersion, p.profile);
+        auto const* catalog = CatalogByPermit(p);
+        if ((!profile || !PilotAllowed(p.profileVersion, p.profile, p.map, p.difficulty, p.realmExpansion)) &&
+            !catalog)
+            return "unsupported_dungeon_profile";
         // Context registration happens on DC's first world tick. An early or
         // mismatched provider call must not dereference a missing run value.
         for (auto guid : p.members)
@@ -125,13 +236,13 @@ public:
         if (!PlayerbotAI::IsTank(leader) || DcLeaderSignal::FindLeaderTank(leader) != leader)
             return "selected_tank_not_dc_leader";
         if (!leader->GetMap() || !leader->GetMap()->IsDungeon() || leader->GetMap()->IsRaid() ||
-            leader->GetMapId() != profile->map || leader->GetInstanceId() != p.instance ||
+            leader->GetMapId() != p.map || leader->GetInstanceId() != p.instance ||
             leader->GetMap()->GetDifficulty() != DUNGEON_DIFFICULTY_NORMAL)
             return "unsupported_map_instance_or_difficulty";
         auto* instance = leader->GetInstanceScript();
         if (!instance)
             return "instance_script_unavailable";
-        auto required = RequiredMask(*profile);
+        auto required = catalog ? catalog->requiredEncounters : RequiredMask(*profile);
         if (!required)
             return "pilot_encounter_definitions_or_spawns_incompatible";
         if (DcRun::Of(GET_PLAYERBOT_AI(leader)).autonomyRun != p.nonce &&
@@ -151,13 +262,14 @@ public:
             dps += PlayerbotAI::IsDps(m);
             if (m->GetTeamId() != leader->GetTeamId())
                 return "faction_mismatch";
-            if (!PilotEligible(*profile, p.realmExpansion, m->GetLevel(), GET_PLAYERBOT_AI(m)->GetEquipGearScore(m)))
+            if (catalog ? !CatalogEligible(*catalog, p.realmExpansion, m->GetLevel(), GET_PLAYERBOT_AI(m)->GetEquipGearScore(m)) :
+                          !PilotEligible(*profile, p.realmExpansion, m->GetLevel(), GET_PLAYERBOT_AI(m)->GetEquipGearScore(m)))
                 return "pilot_level_or_equipment_ineligible";
             if (!PilotEquipmentReady(m, INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND,
                                      EQUIPMENT_SLOT_START, EQUIPMENT_SLOT_END))
                 return "pilot_equipment_missing_or_broken";
             // loginCheck avoids the core's intentional ALREADY_IN_MAP refusal.
-            if (sMapMgr->PlayerCannotEnter(profile->map, m, true) != Map::CAN_ENTER)
+            if (sMapMgr->PlayerCannotEnter(p.map, m, true) != Map::CAN_ENTER)
                 return "ordinary_instance_access_denied";
             auto const& run = DcRun::Of(GET_PLAYERBOT_AI(m));
             if (run.enabled && run.autonomyRun != p.nonce)
@@ -214,11 +326,12 @@ public:
         auto* instance = leader->GetInstanceScript();
         s.encounters = instance ? instance->GetCompletedEncounterMask() : 0;
         auto const* profile = FindPilot(p.profileVersion, p.profile);
-        s.requiredEncounters = profile ? RequiredMask(*profile) : 0;
+        s.requiredEncounters = profile ? RequiredMask(*profile) : CatalogMask(p);
         if (!run.enabled)
         {
-            bool complete = PilotCompleted(run.autonomyEnd == DcActionShared::kReasonAllCleared,
-                                           s.encounters, s.requiredEncounters);
+            bool allCleared = run.autonomyEnd == DcActionShared::kReasonAllCleared;
+            bool complete = profile ? PilotCompleted(allCleared, s.encounters, s.requiredEncounters) :
+                                      CatalogCompleted(allCleared, s.encounters, s.requiredEncounters);
             s.state = complete ? State::Completed : State::Failed;
             s.reason = run.autonomyEnd.empty() ? "disabled_without_success_evidence" : run.autonomyEnd;
             if (!complete && run.autonomyEnd == DcActionShared::kReasonAllCleared)
@@ -285,6 +398,18 @@ Status Start(Permit const& p) { return controller.Start(p); }
 Status Poll(Permit const& p) { return controller.Poll(p); }
 Status Stop(Permit const& p) { return controller.Stop(p); }
 Executor const executor{Version, Start, Poll, Stop};
+std::vector<CatalogProfile> ListCatalog(std::uint32_t realmExpansion)
+{
+    if (!engine.OnWorldThread() || !engine.Enabled() || realmExpansion > 1 ||
+        realmExpansion != DcSettings::GetUInt(ObjectGuid::Empty, "Autonomy.MaxExpansion"))
+        return {};
+    auto rows = CatalogRows();
+    for (auto& row : rows)
+        if (row.reason.empty() && row.expansion > realmExpansion)
+            row.reason = "above_realm_expansion_cap";
+    return rows;
+}
+Catalog const catalog{CatalogVersion, ListCatalog};
 class BridgeWorld final : public WorldScript
 {
 public:
@@ -293,6 +418,7 @@ public:
     {
         engine.thread = std::this_thread::get_id();
         RegisterExecutor(&executor);
+        RegisterCatalog(&catalog);
     }
     void OnUpdate(uint32 diff) override
     {
