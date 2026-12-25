@@ -16,11 +16,14 @@ body='\nint main(){ Group g; Session regular,gm{2}; Player bot{10,true,false,&g,
 with tempfile.TemporaryDirectory(prefix='dc-autonomy-') as tmp:
     source=Path(tmp)/'chat.cpp'; source.write_text(header+function+body)
     runtime=(root/'src/Integration/DcAutonomyRuntime.cpp').read_text()
+    begin=runtime.index('bool OutdoorPortalMap(')
+    finish=runtime.index('std::vector<CatalogProfile> const& CatalogRows()', begin)
+    (Path(tmp)/'AutonomyCatalogBody.h').write_text(runtime[begin:finish])
     begin=runtime.index('std::uint32_t RequiredMask(')
     finish=runtime.index('\nclass EnginePort', begin)
     (Path(tmp)/'AutonomyEvidenceBody.h').write_text(runtime[begin:finish])
     for std in ('c++17','c++20'):
-        for src in (source,root/'t/TestAutonomyStandalone.cpp',root/'t/TestAutonomyEvidence.cpp',root/'t/TestAutonomyEquipment.cpp'):
+        for src in (source,root/'t/TestAutonomyStandalone.cpp',root/'t/TestAutonomyEvidence.cpp',root/'t/TestAutonomyEquipment.cpp',root/'t/TestAutonomyCatalog.cpp'):
             out=Path(tmp)/'test'
             subprocess.run(['c++','-std='+std,'-O2','-Wall','-Wextra','-Werror','-pedantic','-I'+str(root/'src'),'-I'+tmp,str(src),'-o',str(out)],check=True)
             subprocess.run([str(out)],check=True)

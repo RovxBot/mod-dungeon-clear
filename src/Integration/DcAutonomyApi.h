@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <string>
 #include "DcAutonomyPilot.h"
+#include "DcAutonomyCatalog.h"
 
 // Internal, value-only ABI. Calls are restricted to the world update barrier
 // after map workers have joined. Registration is process-lifetime, single owner.

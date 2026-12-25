@@ -2050,8 +2050,10 @@ DungeonClear.BgQueueFill.GearQuality = 0
 
 DungeonClear.BgQueueFill.LogoutOnRelease = 1
 
-# Internal M3A provider. No chat authorization changes; requires autonomy v2.
-# One already eligible five-bot group in Ragefire Chasm normal; travel is separate.
+# Trusted internal provider. No chat authorization changes; requires autonomy v2.
+# Accepts one eligible five-bot normal party. The optional catalog capability
+# exposes Classic/TBC map metadata to the owner; the RFC pilot is still supported.
+# Catalog availability is not proof of successful dungeon automation.
 DungeonClear.Autonomy.Enable = 0
 # Independent trusted-pilot progression ceiling: 0 Classic, 1 TBC.
 # Operator-supplied limit only; this does not discover realm progression.
